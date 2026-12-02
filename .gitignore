@@ -1,0 +1,15 @@
+# 构建产物
+bin/
+dist/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# 运行时生成
+wpctl.log
+task.xml
+wpctl.state
