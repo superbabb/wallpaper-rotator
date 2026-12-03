@@ -4,6 +4,7 @@
 // 用法（命令行）：
 //   wpctl.exe              双击打开 GUI（无参数）
 //   wpctl.exe apply [--dry-run]  按配置选当天壁纸并设置
+//   wpctl.exe next               下一张（洗牌/顺序模式，遍历完前不重复）
 //   wpctl.exe set <图片路径>      设置指定图片为壁纸
 //   wpctl.exe enable              保存配置 + 注册计划任务 + 立即应用
 //   wpctl.exe disable             移除计划任务（保留当前壁纸）
@@ -11,7 +12,7 @@
 //   wpctl.exe status              显示配置/当天图片/计划任务状态
 //   wpctl.exe install             安装到 %LOCALAPPDATA%\WallpaperRotator 并启用
 //   wpctl.exe uninstall           还原壁纸、删除任务与安装目录
-//   wpctl.exe --config <ini>      指定配置文件（其余命令前）
+//   wpctl.exe <命令> --config <ini>  用指定配置文件
 
 #include <windows.h>
 #include <shellapi.h>
@@ -272,13 +273,16 @@ static void SaveConfig(const Config& c) {
 }
 
 // ---------------------------------------------------------------------------
-// 状态（备份壁纸 / 顺序索引）
+// 状态（备份壁纸 / 洗牌牌堆与游标）
 // ---------------------------------------------------------------------------
 
 struct State {
-    std::wstring backup;
-    std::wstring lastDate;
-    long long seq = 0;
+    std::wstring backup;      // 启用前壁纸
+    std::wstring lastDate;    // sequence/shuffle：上次自动换图的日期 YYYYMMDD
+    std::vector<int> deck;    // 图片索引的排列（sequence 为恒等序，shuffle 为洗牌序）
+    long long pos = 0;        // 游标：deck 中的当前位置
+    std::wstring deckSig;     // 图片列表指纹（列表变化时重建牌堆）
+    std::wstring deckMode;    // 牌堆是给哪个 mode 建的
 };
 
 static std::wstring StatePath() {
@@ -287,12 +291,27 @@ static std::wstring StatePath() {
     return p.substr(0, i) + L"\\wpctl.state";
 }
 
+// 解析逗号分隔的整数序列
+static std::vector<int> parseDeck(const std::wstring& s) {
+    std::vector<int> v;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t c = s.find(L',', pos);
+        std::wstring one = (c == std::wstring::npos) ? s.substr(pos) : s.substr(pos, c - pos);
+        std::wstring t = trim(one);
+        if (!t.empty()) v.push_back(_wtoi(t.c_str()));
+        if (c == std::wstring::npos) break;
+        pos = c + 1;
+    }
+    return v;
+}
+
 static State LoadState() {
     State s;
     std::wstring path = StatePath();
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
-        char buf[4096];
+        char buf[8192];
         while (fgets(buf, sizeof(buf), f)) {
             std::wstring w;
             int len = (int)strlen(buf);
@@ -305,18 +324,33 @@ static State LoadState() {
             std::wstring v = trim(t.substr(eq + 1));
             if (k == L"backup") s.backup = v;
             else if (k == L"lastDate") s.lastDate = v;
-            else if (k == L"seq") s.seq = _wtoi64(v.c_str());
+            else if (k == L"deck") s.deck = parseDeck(v);
+            else if (k == L"pos") s.pos = _wtoi64(v.c_str());
+            else if (k == L"deckSig") s.deckSig = v;
+            else if (k == L"deckMode") s.deckMode = v;
         }
         fclose(f);
     }
     return s;
 }
 
+static std::wstring deckToStr(const std::vector<int>& d) {
+    std::wstring out;
+    for (size_t i = 0; i < d.size(); ++i) {
+        if (i) out += L",";
+        out += std::to_wstring(d[i]);
+    }
+    return out;
+}
+
 static void SaveState(const State& s) {
     std::string out;
     out += "backup=" + toUtf8(s.backup) + "\n";
     out += "lastDate=" + toUtf8(s.lastDate) + "\n";
-    out += "seq=" + std::to_string(s.seq) + "\n";
+    out += "pos=" + std::to_string(s.pos) + "\n";
+    out += "deckSig=" + toUtf8(s.deckSig) + "\n";
+    out += "deckMode=" + toUtf8(s.deckMode) + "\n";
+    out += "deck=" + toUtf8(deckToStr(s.deck)) + "\n";
     WriteFileText(StatePath(), out);
 }
 
@@ -465,26 +499,89 @@ static std::wstring TodayStr() {
     return b;
 }
 
-static std::wstring PickWallpaper(const Config& c, const State& s, const std::wstring& today, long long* newSeq) {
-    auto files = GatherImages(c);
+// FNV-1a 64 位指纹（UTF-16 码元）
+static std::wstring fnvHex(const std::wstring& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (wchar_t ch : s) {
+        h ^= (uint64_t)(unsigned short)ch;
+        h *= 1099511628211ull;
+    }
+    wchar_t buf[24];
+    swprintf_s(buf, L"%016llx", (unsigned long long)h);
+    return buf;
+}
+
+// 图片列表指纹（排序后小写路径拼接）
+static std::wstring ListSig(const std::vector<std::wstring>& files) {
+    std::wstring all;
+    for (auto& f : files) all += lower(f) + L"\n";
+    return fnvHex(all);
+}
+
+// 生成 0..N-1 的排列（shuffled 为洗牌序，否则恒等序）
+static std::vector<int> MakeOrder(size_t n, bool shuffled) {
+    std::vector<int> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = (int)i;
+    if (shuffled && n > 1) {
+        uint64_t seed = GetTickCount64();
+        LARGE_INTEGER pc; QueryPerformanceCounter(&pc);
+        seed ^= (uint64_t)pc.QuadPart;
+        seed ^= (uint64_t)GetCurrentProcessId() << 32;
+        auto rnd = [&]() -> uint64_t {
+            seed += 0x9E3779B97F4A7C15ull;
+            uint64_t z = seed;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = n - 1; i > 0; --i) {
+            size_t j = (size_t)(rnd() % (i + 1));
+            std::swap(v[i], v[j]);
+        }
+    }
+    return v;
+}
+
+// 确保牌堆与当前图片列表/mode 匹配；返回当前游标（会修正越界，可能重建牌堆）
+static size_t EnsureDeck(const Config& c, State& s, const std::vector<std::wstring>& files, bool* rebuilt = nullptr) {
+    size_t n = files.size();
+    std::wstring sig = ListSig(files);
+    bool shuffled = (c.mode == L"shuffle");
+    bool r = (s.deck.size() != n || s.deckSig != sig || s.deckMode != c.mode);
+    if (r) {
+        s.deck = MakeOrder(n, shuffled);
+        s.pos = 0;
+        s.deckSig = sig;
+        s.deckMode = c.mode;
+    }
+    if (s.pos < 0 || (size_t)s.pos >= n) s.pos = 0;
+    if (rebuilt) *rebuilt = r;
+    return (size_t)s.pos;
+}
+
+// 游标 +1；shuffle 模式下走完一圈（回到 0）时重新洗牌
+static void AdvanceCursor(const Config& c, State& s, const std::vector<std::wstring>& files) {
+    size_t n = files.size();
+    if (n == 0) return;
+    s.pos = (s.pos + 1) % (long long)n;
+    if (s.pos == 0 && c.mode == L"shuffle") {
+        s.deck = MakeOrder(n, true);
+        // deckSig 不变（文件集合未变）
+    }
+}
+
+// 只读预览：当前会展示的图（不修改状态）
+static std::wstring PreviewPick(const Config& c, const State& s, const std::vector<std::wstring>& files) {
     if (files.empty()) return L"";
     size_t n = files.size();
-    size_t idx = 0;
-    long long seq = s.seq;
     if (c.mode == L"date") {
         SYSTEMTIME st; GetLocalTime(&st);
-        idx = ((size_t)(DayOfYear(st) - 1)) % n;
-    } else if (c.mode == L"sequence") {
-        if (s.lastDate != today) seq = s.seq + 1;
-        idx = (size_t)((seq < 0 ? 0 : seq) % (long long)n);
-        if (newSeq) *newSeq = seq;
-    } else {
-        SYSTEMTIME st; GetLocalTime(&st);
-        uint64_t seed = (uint64_t)st.wYear * 10000u + (uint64_t)st.wMonth * 100u + st.wDay;
-        seed = seed * 2654435761ull;
-        idx = (size_t)(seed % n);
+        return files[((size_t)(DayOfYear(st) - 1)) % n];
     }
-    return files[idx];
+    if (s.deck.size() == n && (size_t)s.pos >= 0 && (size_t)s.pos < n) {
+        return files[s.deck[(size_t)s.pos]];
+    }
+    return files[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -577,17 +674,49 @@ static int runApply(bool dryRun) {
     if (files.empty()) { println(L"错误：没有可用图片（检查 include/exclude 配置）"); logline(L"apply: no images"); return 1; }
     State s = LoadState();
     std::wstring today = TodayStr();
-    long long newSeq = s.seq;
-    std::wstring pick = PickWallpaper(c, s, today, &newSeq);
-    if (pick.empty()) { println(L"错误：选图失败"); return 1; }
+    std::wstring pick;
+    if (c.mode == L"date") {
+        SYSTEMTIME st; GetLocalTime(&st);
+        pick = files[((size_t)(DayOfYear(st) - 1)) % files.size()];
+    } else {
+        bool rebuilt = false;
+        EnsureDeck(c, s, files, &rebuilt);
+        if (rebuilt) {
+            s.lastDate = today;
+        } else if (s.lastDate != today) {
+            AdvanceCursor(c, s, files);
+            s.lastDate = today;
+        }
+        pick = files[s.deck[(size_t)s.pos]];
+    }
     println(L"今天(" + today + L")壁纸: " + pick);
     if (dryRun) return 0;
     bool ok = SetWallpaperFile(pick, c.fit);
-    s.lastDate = today;
-    if (c.mode == L"sequence") s.seq = newSeq;
     SaveState(s);
     logline(L"apply: " + pick + (ok ? L" OK" : L" FAILED"));
     println(ok ? L"已设置。" : L"设置失败。");
+    return ok ? 0 : 1;
+}
+
+static int runNext() {
+    Config c = LoadConfig();
+    if (c.mode == L"date") {
+        println(L"date 模式按日期映射，没有“下一张”；请把 [general] 的 mode 改为 shuffle 或 sequence。");
+        return 0;
+    }
+    auto files = GatherImages(c);
+    if (files.empty()) { println(L"错误：没有可用图片。"); return 1; }
+    State s = LoadState();
+    bool rebuilt = false;
+    EnsureDeck(c, s, files, &rebuilt);
+    if (!rebuilt) AdvanceCursor(c, s, files);
+    size_t p = (size_t)s.pos;
+    std::wstring pick = files[s.deck[p]];
+    bool ok = SetWallpaperFile(pick, c.fit);
+    SaveState(s);
+    println(ok ? L"下一张(" + std::to_wstring(p + 1) + L"/" + std::to_wstring(files.size()) + L"): " + pick
+              : L"设置失败: " + pick);
+    logline(L"next: " + pick + (ok ? L" OK" : L" FAILED"));
     return ok ? 0 : 1;
 }
 
@@ -604,7 +733,10 @@ static int runEnable() {
     State s = LoadState();
     s.backup = GetCurrentWallpaper();
     s.lastDate = L"";
-    s.seq = 0;
+    s.deck.clear();
+    s.pos = 0;
+    s.deckSig.clear();
+    s.deckMode.clear();
     SaveState(s);
     bool ok = EnableSchedule();
     println(ok ? L"计划任务已注册。" : L"计划任务注册失败。");
@@ -643,10 +775,11 @@ static int runStatus() {
     println(L"排除规则:");
     for (auto& p : c.exclude) println(L"  - " + p.pat);
     println(L"匹配图片: " + std::to_wstring(files.size()) + L" 张");
-    std::wstring today = TodayStr();
-    long long newSeq = s.seq;
-    std::wstring pick = PickWallpaper(c, s, today, &newSeq);
-    if (!pick.empty()) println(L"今天壁纸: " + pick);
+    std::wstring pick = PreviewPick(c, s, files);
+    if (!pick.empty()) {
+        if (c.mode == L"date") println(L"今天壁纸: " + pick);
+        else println(L"当前(" + std::to_wstring(s.pos + 1) + L"/" + std::to_wstring(files.size()) + L"): " + pick);
+    }
     println(L"计划任务: " + std::wstring(ScheduleExists() ? L"已启用" : L"未启用"));
     println(L"备份壁纸: " + (s.backup.empty() ? L"(无)" : s.backup));
     return 0;
@@ -662,6 +795,7 @@ static void ShowHelp() {
     println(L"wpctl — 壁纸轮换工具");
     println(L"  wpctl               打开 GUI");
     println(L"  wpctl apply         按配置设置当天壁纸（--dry-run 仅预览）");
+    println(L"  wpctl next          下一张（shuffle/sequence，遍历完前不重复）");
     println(L"  wpctl set <图片>     设置指定图片");
     println(L"  wpctl enable        保存配置并注册计划任务 + 立即应用");
     println(L"  wpctl disable       删除计划任务");
@@ -670,7 +804,7 @@ static void ShowHelp() {
     println(L"  wpctl get           显示当前壁纸路径");
     println(L"  wpctl install       安装到 %LOCALAPPDATA%\\WallpaperRotator 并启用");
     println(L"  wpctl uninstall     还原并卸载");
-    println(L"  wpctl --config <ini> 指定配置文件");
+    println(L"  wpctl <命令> --config <ini> 用指定配置文件");
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +885,7 @@ static int runUninstall() {
 #define IDC_RESTORE  1012
 #define IDC_CLOSE    1013
 #define IDC_ADDFOLDER 1014
+#define IDC_NEXT     1015
 
 static HWND g_include, g_exclude, g_mode, g_fit, g_status;
 
@@ -790,12 +925,13 @@ static void RefreshStatus() {
     Config c = LoadConfig();
     State s = LoadState();
     auto files = GatherImages(c);
-    std::wstring today = TodayStr();
-    long long newSeq = s.seq;
-    std::wstring pick = PickWallpaper(c, s, today, &newSeq);
+    std::wstring pick = PreviewPick(c, s, files);
     std::wstring txt = L"配置: " + ConfigPath() + L"\r\n";
     txt += L"匹配图片: " + std::to_wstring(files.size()) + L" 张\r\n";
-    if (!pick.empty()) txt += L"今天壁纸: " + pick + L"\r\n";
+    if (!pick.empty()) {
+        if (c.mode == L"date") txt += L"今天壁纸: " + pick + L"\r\n";
+        else txt += L"当前(" + std::to_wstring(s.pos + 1) + L"/" + std::to_wstring(files.size()) + L"): " + pick + L"\r\n";
+    }
     txt += L"计划任务: " + std::wstring(ScheduleExists() ? L"已启用" : L"未启用") + L"\r\n";
     SetEditText(g_status, txt);
 }
@@ -852,7 +988,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_mode = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 12, 330, 140, 200, hwnd, (HMENU)IDC_MODE, hi, nullptr);
         SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)L"date 按日期");
         SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)L"sequence 顺序");
-        SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)L"shuffle 随机(当天固定)");
+        SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)L"shuffle 洗牌(不重复)");
         CreateWindowExW(0, L"STATIC", L"填充", WS_CHILD | WS_VISIBLE, 170, 312, 60, 18, hwnd, nullptr, hi, nullptr);
         g_fit = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 170, 330, 140, 200, hwnd, (HMENU)IDC_FIT, hi, nullptr);
         SendMessageW(g_fit, CB_ADDSTRING, 0, (LPARAM)L"fill 填充");
@@ -863,10 +999,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_fit, CB_ADDSTRING, 0, (LPARAM)L"span 跨屏");
         g_status = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
             12, 360, 500, 96, hwnd, (HMENU)IDC_STATUS, hi, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"保存并启用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 464, 110, 30, hwnd, (HMENU)IDC_ENABLE, hi, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"立即应用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 132, 464, 110, 30, hwnd, (HMENU)IDC_APPLY, hi, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"还原并停用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 252, 464, 130, 30, hwnd, (HMENU)IDC_RESTORE, hi, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 464, 110, 30, hwnd, (HMENU)IDC_CLOSE, hi, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"保存并启用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 464, 96, 30, hwnd, (HMENU)IDC_ENABLE, hi, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"立即应用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 112, 464, 84, 30, hwnd, (HMENU)IDC_APPLY, hi, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"下一张", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 200, 464, 76, 30, hwnd, (HMENU)IDC_NEXT, hi, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"还原并停用", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 280, 464, 112, 30, hwnd, (HMENU)IDC_RESTORE, hi, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 396, 464, 96, 30, hwnd, (HMENU)IDC_CLOSE, hi, nullptr);
 
         Config c = LoadConfig();
         std::wstring inc;
@@ -899,6 +1036,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_APPLY:
             ReadControlsToConfig(c); SaveConfig(c);
             runApply(false);
+            RefreshStatus(); break;
+        case IDC_NEXT:
+            ReadControlsToConfig(c); SaveConfig(c);
+            runNext();
             RefreshStatus(); break;
         case IDC_RESTORE:
             runRestore();
@@ -967,6 +1108,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
             if (args[i] == L"--config") g_configPath = args[i + 1];
         }
         if (cmd == L"apply") rc = runApply((args.size() > 1 && args[1] == L"--dry-run"));
+        else if (cmd == L"next") rc = runNext();
         else if (cmd == L"set" && args.size() > 1) rc = runSet(args[1]);
         else if (cmd == L"enable") rc = runEnable();
         else if (cmd == L"disable") rc = runDisable();
